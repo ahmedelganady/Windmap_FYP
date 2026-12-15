@@ -1,6 +1,7 @@
 """Run folders, the CSV format and the time alignment used when loading."""
 import numpy as np
 
+from windmap_hw import config
 from windmap_hw.recording import (CsvLog, load_vicon, new_run, read_meta,
                                   tick_to_host_time)
 from windmap_hw.vicon import VICON_COLUMNS, quat_to_rpy_deg
@@ -42,7 +43,7 @@ def test_tick_to_host_time_recovers_the_clock_offset_despite_radio_delay():
 def test_load_vicon_adds_capture_time_and_angles(tmp_path):
     path = tmp_path / "vicon.csv"
     quat = (0.0, 0.2588190, 0.0, 0.9659258)              # +30 deg about y
-    log = CsvLog(path, VICON_COLUMNS, {"object": "cf_windmap"})
+    log = CsvLog(path, VICON_COLUMNS, {"object": config.VICON_OBJECT})
     log.write([100.014, 7, 0.014, 1, 1.0, 2.0, 3.0, *quat])
     log.write([100.019, 8, 0.014, 0] + [""] * 7)
     log.close()

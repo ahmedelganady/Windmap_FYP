@@ -19,6 +19,8 @@ from cflib.crazyflie.toc import Toc
 from cflib.crtp.crtpstack import CRTPPacket, CRTPPort
 from cflib.utils.callbacks import Caller
 
+from . import config
+
 REFERENCE = Path(__file__).parent / "reference"
 
 # Log-port commands (cflib/crazyflie/log.py)
@@ -314,11 +316,13 @@ class FakeViconClient:
 
     OTHER = "Crazyflie_R"
 
-    def __init__(self, rate_hz=200, objects=("Crazyflie_R", "cf_windmap", "Wand"),
+    def __init__(self, rate_hz=200, objects=None,
                  dropouts=(), stall_at=None, zero_bug=False, reachable=True):
         import pyvicon_datastream as pv
         self._pv = pv
         self.rate_hz = rate_hz
+        if objects is None:              # ours (whatever config names it) and two others
+            objects = (self.OTHER, config.VICON_OBJECT, "Wand")
         self.objects = list(objects)
         self.dropouts = [tuple(d) for d in dropouts]
         self.stall_at = stall_at
