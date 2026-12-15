@@ -1,0 +1,7 @@
+# Recorded runs (large, backed up outside git)
+data/
+
+# Python build/test artefacts
+__pycache__/
+.pytest_cache/
+*.egg-info/

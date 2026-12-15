@@ -1,0 +1,22 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "windmap-hw"
+version = "0.1.0"
+description = "WindMap hardware layer: Crazyflie logging, Vicon reader, Vicon-to-drone bridge"
+requires-python = ">=3.10"
+dependencies = ["cflib", "pyvicon-datastream"]
+
+[project.optional-dependencies]
+analysis = ["numpy", "pandas"]
+
+[tool.setuptools]
+packages = ["windmap_hw"]
+
+[tool.setuptools.package-data]
+windmap_hw = ["reference/*.txt"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
