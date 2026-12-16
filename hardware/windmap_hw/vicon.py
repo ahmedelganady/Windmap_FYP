@@ -9,7 +9,7 @@ if the WiFi drops. So the reading happens in a separate process: the radio
 threads talking to the drone are never slowed down, and a stuck reader can be
 killed. This process just receives the finished samples through a pipe.
 
-Only the object named in config.VICON_OBJECT is ever read.
+Only the object named in the drone's profile (drones.py) is ever read.
 """
 import math
 import multiprocessing
@@ -21,7 +21,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime
 
-from . import config
+from . import arena, config, drones
 from .recording import CsvLog, notes_for
 
 VICON_COLUMNS = ["t_host", "frame", "latency_s", "valid",
@@ -41,10 +41,15 @@ class ViconSample:
     valid: bool            # False = object occluded / not tracked in this frame
     pos: tuple = None      # (x, y, z) in metres, Vicon world frame
     quat: tuple = None     # (qx, qy, qz, qw), body -> world
+    t_mono: float = None   # arrival on the laptop's steady clock (time.monotonic)
 
-    def age(self, now=None):
-        """Seconds since this sample arrived."""
-        return (time.time() if now is None else now) - self.t_host
+    def age(self):
+        """Seconds since this sample arrived. Uses the steady clock, so the
+        laptop's date being corrected in mid-flight cannot make an old sample
+        look fresh."""
+        if self.t_mono is not None:
+            return time.monotonic() - self.t_mono
+        return time.time() - self.t_host
 
     @property
     def rpy_deg(self):
@@ -83,14 +88,28 @@ def parse_pose(translation_mm, quat_wxyz):
 def _worker(address, object_name, conn, stop, fake):
     """Runs in the child process: Vicon frames in, plain tuples out."""
     import signal
-    signal.signal(signal.SIGINT, signal.SIG_IGN)     # Ctrl-C is the parent's job
+    # Ctrl-C, a closed terminal window (SIGHUP) and `kill` reach every process
+    # of the program at once. Dealing with them is the parent's job (it lands
+    # the drone); this process must go on reading Vicon meanwhile, or that
+    # landing would have to be flown without Vicon. The parent stops it.
+    for name in ("SIGINT", "SIGHUP", "SIGTERM", "SIGQUIT"):
+        if hasattr(signal, name):
+            signal.signal(getattr(signal, name), signal.SIG_IGN)
     try:
-        import pyvicon_datastream as pv
         if fake is None:
+            # The real Vicon library. Imported here and nowhere else, so that
+            # simulated runs work on a machine that does not have it.
+            try:
+                import pyvicon_datastream as pv
+            except ImportError:
+                conn.send(("error", "The Vicon library is not installed on this computer "
+                                    "(pip install pyvicon-datastream). Simulated runs "
+                                    "(--dry-run) do not need it."))
+                return
             client = pv.PyViconDatastream()
         else:
-            from .fakes import FakeViconClient
-            client = FakeViconClient(**fake)
+            from .fakes import FakeViconClient, ViconNames as pv
+            client = FakeViconClient(ours=object_name, **fake)
         result = client.connect(address)
         if result != pv.Result.Success:
             conn.send(("error", f"Vicon refused the connection ({result.name})"))
@@ -134,12 +153,21 @@ def _worker(address, object_name, conn, stop, fake):
 
 
 class ViconReader:
-    """Streams config.VICON_OBJECT. `fake` (a dict of FakeViconClient options)
-    replaces the Vicon PC with a simulated one for --dry-run and tests."""
+    """Streams the Vicon object of one drone. `drone` is a profile from
+    drones.py or its name (default: the default drone). `fake` (a dict of
+    FakeViconClient options) replaces the Vicon PC with a simulated one for
+    --dry-run and tests."""
 
-    def __init__(self, ip=None, fake=None):
-        self.ip = ip or config.VICON_IP
-        self.object_name = config.VICON_OBJECT
+    def __init__(self, drone=None, room=None, fake=None):
+        if not isinstance(drone, drones.DroneProfile):
+            drone = drones.get(drone)
+        if drone.vicon_object not in drones.vicon_objects():
+            raise ViconError(f"'{drone.vicon_object}' does not belong to a drone listed "
+                             "in drones.py, so it will not be read.")
+        self.room = room or arena.ARENA
+        self.ip = self.room.vicon_ip
+        self.port = self.room.vicon_port
+        self.object_name = drone.vicon_object
         self.fake = fake
         self.subjects = []               # every object name Vicon is streaming
         self.frames = 0                  # frames received
@@ -151,6 +179,8 @@ class ViconReader:
         self._last_valid_t = None
         self._cond = threading.Condition()
         self._listeners = []
+        self.listener_errors = 0         # frames a listener (the CSV writer) failed on
+        self.listener_error = None       # the last such failure, as text
         self._recent = deque(maxlen=1000)
         self._error = None
         self._connected = threading.Event()
@@ -161,6 +191,9 @@ class ViconReader:
     # --- start / stop ------------------------------------------------------
     def start(self, timeout=10.0):
         if self.fake is None:
+            if config.hardware_forbidden():
+                raise ViconError(f"{config.NO_HARDWARE_ENV} is set: not connecting to the "
+                                 "real Vicon. Use --dry-run, or unset it.")
             self._check_reachable()
         else:
             print("[dry-run] simulated Vicon, no network used")
@@ -169,7 +202,7 @@ class ViconReader:
         self._stop = ctx.Event()
         self._proc = ctx.Process(
             target=_worker, name="ViconReader", daemon=True,
-            args=(f"{self.ip}:{config.VICON_PORT}", self.object_name, child_end,
+            args=(f"{self.ip}:{self.port}", self.object_name, child_end,
                   self._stop, self.fake))
         self._proc.start()
         child_end.close()
@@ -204,10 +237,8 @@ class ViconReader:
         self._stop.set()
         self._proc.join(timeout=1.0)
         if self._proc.is_alive():        # stuck waiting for a frame: kill it
-            self._proc.terminate()
+            self._proc.kill()            # (it ignores the polite signals, see _worker)
             self._proc.join(timeout=1.0)
-        if self._proc.is_alive():
-            self._proc.kill()
         self._closing = True
         self._thread.join(timeout=1.0)
         self._conn.close()
@@ -221,9 +252,9 @@ class ViconReader:
 
     def _check_reachable(self):
         try:
-            socket.create_connection((self.ip, config.VICON_PORT), timeout=2.0).close()
+            socket.create_connection((self.ip, self.port), timeout=2.0).close()
         except OSError as e:
-            raise ViconError(f"Cannot reach the Vicon PC at {self.ip}:{config.VICON_PORT} "
+            raise ViconError(f"Cannot reach the Vicon PC at {self.ip}:{self.port} "
                              f"({e}). Are you on the arena WiFi?") from None
 
     # --- receiving ---------------------------------------------------------
@@ -241,15 +272,17 @@ class ViconReader:
         kind = message[0]
         if kind == "sample":
             _, t_host, frame, latency, pose = message
+            t_mono = time.monotonic()
             with self._cond:
                 was_valid = self._latest is not None and self._latest.valid
                 if pose is None:
-                    sample = ViconSample(self.frames, t_host, frame, latency, False)
+                    sample = ViconSample(self.frames, t_host, frame, latency, False,
+                                         t_mono=t_mono)
                     self.invalid += 1
                     self.dropouts += was_valid
                 else:
                     sample = ViconSample(self.frames, t_host, frame, latency, True,
-                                         pose[0], pose[1])
+                                         pose[0], pose[1], t_mono)
                     if self._last_valid_t is not None:
                         self.longest_gap_s = max(self.longest_gap_s,
                                                  t_host - self._last_valid_t)
@@ -260,7 +293,11 @@ class ViconReader:
                 self._recent.append(t_host)
                 self._cond.notify_all()
             for listener in list(self._listeners):
-                listener(sample)
+                try:
+                    listener(sample)
+                except Exception as e:           # e.g. the disk is full: the recording
+                    self.listener_errors += 1    # suffers, the stream to the drone must not
+                    self.listener_error = f"{type(e).__name__}: {e}"
         elif kind == "subjects":
             self.subjects = list(message[1])
             self._have_subjects.set()
@@ -317,9 +354,16 @@ class ViconReader:
 
     def summary(self):
         frames = self.frames
+        latest = self._latest
+        tracked_at_end = latest is not None and latest.valid
+        gap = self.longest_gap_s
+        if latest is not None and not latest.valid and self._last_valid_t is not None:
+            # A loss that never ended is a gap too (it has no end to be measured at).
+            gap = max(gap, latest.t_host - self._last_valid_t)
         return {"frames": frames, "invalid": self.invalid, "dropouts": self.dropouts,
+                "not_recorded": self.listener_errors,
                 "invalid_pct": 100.0 * self.invalid / frames if frames else 0.0,
-                "longest_gap_s": self.longest_gap_s,
+                "longest_gap_s": gap, "tracked_at_end": tracked_at_end,
                 "mean_latency_ms": 1000.0 * self._latency_sum / frames if frames else 0.0}
 
     @contextmanager
@@ -329,7 +373,7 @@ class ViconReader:
         meta = {
             "file": "WindMap Vicon log, one row per Vicon frame",
             "started": datetime.now().isoformat(timespec="seconds"),
-            "vicon": f"{self.ip}:{config.VICON_PORT}" if self.fake is None else "simulated",
+            "vicon": f"{self.ip}:{self.port}" if self.fake is None else "simulated",
             "object": self.object_name,
             "units": "x y z in metres (Vicon world, z up); quaternion body->world",
             "columns": ("t_host = laptop time the frame arrived (s since 1970); "

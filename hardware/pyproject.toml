@@ -5,12 +5,17 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "windmap-hw"
 version = "0.1.0"
-description = "WindMap hardware layer: Crazyflie logging, Vicon reader, Vicon-to-drone bridge"
-requires-python = ">=3.10"
-dependencies = ["cflib", "pyvicon-datastream"]
+description = "WindMap hardware layer: Crazyflie logging, Vicon reader and bridge, flight under a safety monitor, analysis tools"
+requires-python = ">=3.11"
+# Everything a simulated run and the analysis need. The Vicon library is an
+# extra, for the arena laptop only: it is published as source code that has to
+# be compiled, and a machine without a Vicon system has no use for it.
+#     pip install -e hardware             simulated runs, CrazySim, analysis
+#     pip install -e "hardware[vicon]"    the arena laptop
+dependencies = ["cflib", "numpy", "pandas"]
 
 [project.optional-dependencies]
-analysis = ["numpy", "pandas"]
+vicon = ["pyvicon-datastream"]
 
 [tool.setuptools]
 packages = ["windmap_hw"]

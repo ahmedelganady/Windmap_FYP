@@ -1,0 +1,11 @@
+# What the hardware code needs when no real drone or Vicon is involved:
+# --dry-run, --crazysim, the tests and the analysis. Same versions as the
+# pins in ../requirements.txt; each has a ready-built package for Python 3.12
+# on 64-bit ARM Linux (checked against the package index on 2026-12-16).
+#
+#     pip install -r hardware/requirements-sim.txt
+#     pip install -e hardware --no-deps
+cflib==0.1.34
+numpy==2.4.6
+pandas==3.1.0
+pytest==9.1.1

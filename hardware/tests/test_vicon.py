@@ -4,9 +4,11 @@ import time
 
 import pytest
 
-from windmap_hw import config
+from windmap_hw import config, drones
 from windmap_hw.recording import load_vicon, read_meta
 from windmap_hw.vicon import ViconError, ViconReader, parse_pose, quat_to_rpy_deg
+
+OURS = drones.get().vicon_object      # the only object the reader may read
 
 
 # --- pure conversions --------------------------------------------------------
@@ -54,7 +56,7 @@ def test_dropouts_and_gaps_are_counted():
 
 def test_reads_only_our_object_in_metres():
     with ViconReader(fake={}) as vicon:
-        assert "Crazyflie_R" in vicon.subjects and config.VICON_OBJECT in vicon.subjects
+        assert "Crazyflie_R" in vicon.subjects and OURS in vicon.subjects
         first = vicon.require_object()
         assert first.valid
         time.sleep(1.2)
@@ -78,7 +80,7 @@ def test_missing_object_is_an_error_and_never_replaced_by_another():
         time.sleep(0.3)
         with pytest.raises(ViconError) as error:
             vicon.require_object(timeout=0.3)
-        assert "Crazyflie_R" in str(error.value) and config.VICON_OBJECT in str(error.value)
+        assert "Crazyflie_R" in str(error.value) and OURS in str(error.value)
         assert vicon.frames > 20 and vicon.invalid == vicon.frames
         assert vicon.latest().pos is None
 
@@ -118,3 +120,42 @@ def test_stalled_stream_goes_stale_and_can_still_be_stopped():
 def test_unreachable_vicon_fails_cleanly():
     with pytest.raises(ViconError, match="refused"):
         ViconReader(fake={"reachable": False}).start(timeout=5)
+
+
+# --- things that must not stop the stream -----------------------------------------
+
+def test_a_recording_that_fails_does_not_stop_the_stream():
+    """The CSV writer is called for every frame, on the thread that also hands
+    the frames to the bridge. A full disk must cost the recording, not the
+    positions the drone is flying on."""
+    reader = ViconReader(fake={})
+    seen = []
+
+    def full_disk(sample):
+        raise OSError("No space left on device")
+
+    reader.add_listener(full_disk)
+    reader.add_listener(seen.append)
+    pose = ((1.0, 2.0, 3.0), (0.0, 0.0, 0.0, 1.0))
+    for i in range(5):
+        reader._ingest(("sample", 100.0 + i * 0.005, 500 + i, 0.014, pose))
+    assert reader.frames == 5 and len(seen) == 5 and reader.latest().seq == 4
+    assert reader.listener_errors == 5 and "No space left" in reader.listener_error
+    assert reader.summary()["not_recorded"] == 5
+
+
+def test_the_vicon_process_survives_a_closed_terminal_and_a_kill():
+    """Closing the terminal window sends SIGHUP to every process of the
+    program, `kill` sends SIGTERM. The main program lands the drone on those;
+    Vicon must keep streaming while it does."""
+    import os
+    import signal
+    with ViconReader(fake={}) as vicon:
+        vicon.require_object()
+        for name in ("SIGHUP", "SIGTERM", "SIGINT"):
+            os.kill(vicon._proc.pid, getattr(signal, name))
+            time.sleep(0.3)
+            assert vicon._proc.is_alive(), f"{name} ended the Vicon process"
+            assert vicon.latest().age() < 0.1, f"no frames after {name}"
+        started = time.time()
+    assert time.time() - started < 3.5             # and it can still be stopped

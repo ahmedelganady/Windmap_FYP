@@ -131,10 +131,113 @@ def test_set_param_confirms_and_rejects_bad_names(cf):
         drone.set_param(cf, "firmware.revision0", 1)       # read-only
 
 
-def test_the_simulated_drone_rejects_any_flight_command(cf):
+def test_the_logging_only_simulated_drone_rejects_any_flight_command(cf):
+    # FakeCrazyflie is what the bench scripts and the bridge are tested on. The
+    # drone that can fly in simulation is a different one: sim.SimCrazyflie.
     with pytest.raises(FlightCommandAttempted):
         cf.commander.send_setpoint(0, 0, 0, 0)
     with pytest.raises(FlightCommandAttempted):
         cf.supervisor.send_arming_request(True)
     with pytest.raises(FlightCommandAttempted):
         cf.high_level_commander.takeoff(1.0, 2.0)
+
+
+# --- the jump test: which Vicon positions are believed --------------------------
+
+def feed(bridge, positions, period_s=0.005):
+    """Offer the bridge one sample per position, 5 ms apart (as at 200 Hz).
+    Returns, for each, whether it would have been refused as a jump."""
+    from windmap_hw.vicon import ViconSample
+    refused = []
+    for i, pos in enumerate(positions):
+        sample = ViconSample(seq=i, t_host=1000.0 + i * period_s, frame=i, latency=0.014,
+                             valid=True, pos=pos, quat=(0.0, 0.0, 0.0, 1.0))
+        jumped = bridge._jumped(sample)
+        refused.append(jumped)
+        if not jumped:
+            bridge._accept(sample)
+    return refused
+
+
+def test_ordinary_flight_passes_the_jump_test():
+    """1 m/s (the most the experiments fly) plus millimetres of noise."""
+    bridge = ViconBridge(cf=None, vicon=None)
+    path = [(0.005 * i + 0.002 * (-1) ** i, 0.0, 1.0) for i in range(200)]
+    assert not any(feed(bridge, path))
+
+
+def test_one_wild_frame_is_refused_and_the_next_good_one_is_believed():
+    bridge = ViconBridge(cf=None, vicon=None)
+    path = [(0.0, 0.0, 1.0)] * 20 + [(0.6, 0.0, 1.0)] + [(0.0, 0.0, 1.0)] * 5
+    assert feed(bridge, path) == [False] * 20 + [True] + [False] * 5
+
+
+def test_a_position_that_walks_away_in_small_steps_is_refused():
+    """Each step is 14 cm, under the 15 cm limit, so it passes the test against
+    the sample just before it. Five of them in 25 ms is 28 m/s: the test
+    against the oldest sample of the last 0.1 s is what catches it."""
+    bridge = ViconBridge(cf=None, vicon=None)
+    steady = [(0.0, 0.0, 1.0)] * 20
+    walking = [(0.14 * (i + 1), 0.0, 1.0) for i in range(8)]
+    refused = feed(bridge, steady + walking)
+    assert not any(refused[:20])
+    assert refused[20] is False, "one 14 cm step alone is allowed"
+    assert all(refused[23:]), refused[20:]
+    # the furthest position believed stays within the allowance for 0.1 s
+    assert bridge.good.pos[0] <= bridge.jump_m + bridge.max_speed_ms * 0.1 + 1e-9
+
+
+def test_a_short_gap_in_vicon_during_a_fast_pass_is_bridged():
+    """At 1 m/s the drone is 25 cm further on after a quarter of a second
+    without Vicon. That is where it should be, not a glitch. (Refusing it
+    would end every such pass in a landing without Vicon.)"""
+    from windmap_hw.vicon import ViconSample
+    for speed, gap_s in ((1.0, 0.20), (1.0, 0.28), (0.9, 0.25), (0.5, 0.29)):
+        bridge = ViconBridge(cf=None, vicon=None)
+        at = lambda t: (speed * t, 0.0, 1.0)
+        before = [0.005 * i for i in range(60)]
+        after = [before[-1] + gap_s + 0.005 * i for i in range(20)]
+        refused = []
+        for i, t in enumerate(before + after):
+            sample = ViconSample(seq=i, t_host=1000.0 + t, frame=i, latency=0.014,
+                                 valid=True, pos=at(t), quat=(0.0, 0.0, 0.0, 1.0))
+            refused.append(bridge._jumped(sample))
+            if not refused[-1]:
+                bridge._accept(sample)
+        assert not any(refused), (speed, gap_s, refused[55:])
+
+
+def test_one_odd_frame_does_not_spoil_what_follows():
+    """A frame 14 cm out is small enough to be believed. The frames after it
+    must still be: the bridge's idea of how the drone is moving must not be
+    thrown by one frame."""
+    bridge = ViconBridge(cf=None, vicon=None)
+    path = [(0.0, 0.0, 1.0)] * 30 + [(0.14, 0.0, 1.0)] + [(0.0, 0.0, 1.0)] * 40
+    assert not any(feed(bridge, path))
+
+
+def test_the_jump_test_uses_the_steady_clock():
+    """The laptop's date being set back in mid-flight must not make every
+    later sample look like a jump."""
+    from windmap_hw.vicon import ViconSample
+    bridge = ViconBridge(cf=None, vicon=None)
+    refused = []
+    for i in range(80):
+        t = 0.005 * i
+        wall = 1000.0 + t - (5.0 if i >= 40 else 0.0)        # the date jumps back 5 s
+        sample = ViconSample(seq=i, t_host=wall, frame=i, latency=0.014, valid=True,
+                             pos=(1.0 * t, 0.0, 1.0), quat=(0.0, 0.0, 0.0, 1.0),
+                             t_mono=50.0 + t)
+        refused.append(bridge._jumped(sample))
+        if not refused[-1]:
+            bridge._accept(sample)
+    assert not any(refused)
+
+
+def test_a_position_that_jumps_and_stays_wrong_is_never_believed():
+    """The allowance stops growing after 0.1 s, so waiting does not help a
+    wrong position: the bridge keeps refusing until it gives up (and the
+    flight is landed)."""
+    bridge = ViconBridge(cf=None, vicon=None)
+    path = [(0.0, 0.0, 1.0)] * 20 + [(0.6, 0.0, 1.0)] * 100       # wrong for 0.5 s
+    assert all(feed(bridge, path)[20:])

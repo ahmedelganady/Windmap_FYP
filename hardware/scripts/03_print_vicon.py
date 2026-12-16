@@ -4,7 +4,7 @@
     python scripts/03_print_vicon.py --record         # also save vicon.csv
     python scripts/03_print_vicon.py --dry-run        # simulated Vicon, no network
 
-The object name comes from config.VICON_OBJECT. Other people's objects are
+The object name comes from the drone's profile in drones.py. Other people's objects are
 listed by name so you can see them, and never read.
 """
 import argparse
@@ -62,7 +62,7 @@ def main():
         return 1
 
     print(f"\n=== Result: {summary['frames']} frames, {rate:.0f} Hz "
-          f"(expected {config.VICON_EXPECTED_HZ}) ===")
+          f"(expected {vicon.room.vicon_hz}) ===")
     print(f"  not tracked     {summary['invalid']} frames ({summary['invalid_pct']:.2f} %), "
           f"{summary['dropouts']} dropouts")
     print(f"  longest gap     {summary['longest_gap_s'] * 1000:.0f} ms between tracked frames")

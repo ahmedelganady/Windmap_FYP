@@ -1,6 +1,11 @@
 """Run folders, the CSV file format, and loading a recorded run for analysis.
 
-File format (both cf.csv and vicon.csv):
+A run folder holds:
+    cf.csv        the drone's log (100 Hz)          cf_slow.csv   slow values (10 Hz)
+    vicon.csv     every Vicon frame                 events.csv    what the script did, and when
+    run.json      who, what, which battery ...      notes.txt     free text
+
+File format (cf.csv, cf_slow.csv, vicon.csv, events.csv):
 
     # key: value          <- metadata, written when recording starts
     # ...
@@ -11,14 +16,26 @@ File format (both cf.csv and vicon.csv):
 `pandas.read_csv(path, comment="#")` reads it directly.
 """
 import csv
+import json
 import os
 import re
 import threading
 import time
 from datetime import datetime
+from importlib.metadata import PackageNotFoundError, version   # reads installed versions
 from pathlib import Path
 
 from . import config
+
+
+def software():
+    """Which versions of this package and of cflib made a recording."""
+    def of(name):
+        try:
+            return version(name)
+        except PackageNotFoundError:      # run straight from a clone, not pip-installed
+            return "(not installed)"
+    return f"windmap_hw {of('windmap-hw')}, cflib {of('cflib')}"
 
 
 def new_run(label, notes="", data_dir=None, dry_run=False):
@@ -98,9 +115,47 @@ class CsvLog:
             self._f = None
 
 
+class EventLog:
+    """What the script did and when: one row per step, with start and end time
+    on the laptop clock. The analysis uses it to find, say, the 45 s the drone
+    hovered facing 90 degrees, instead of guessing from the data.
+
+        events.add("hold", "heading_90", t0=start, t1=end, yaw_deg=90)
+
+    Without a path the rows are only kept in memory (`.rows`).
+    """
+    COLUMNS = ["t0", "t1", "kind", "label", "info"]
+
+    def __init__(self, path=None, meta=None):
+        self.rows = []
+        self._csv = CsvLog(path, self.COLUMNS, meta or {}) if path is not None else None
+
+    def add(self, kind, label="", t0=None, t1=None, **info):
+        t0 = time.time() if t0 is None else t0
+        t1 = t0 if t1 is None else t1
+        self.rows.append({"t0": t0, "t1": t1, "kind": kind, "label": label, "info": info})
+        if self._csv is not None:
+            self._csv.write([f"{t0:.4f}", f"{t1:.4f}", kind, label,
+                             json.dumps(info, default=str)])
+
+    def close(self):
+        if self._csv is not None:
+            self._csv.close()
+
+
 # ---------------------------------------------------------------------------
 # Loading (analysis side; needs numpy and pandas, recording does not)
 # ---------------------------------------------------------------------------
+
+def load_events(path):
+    """events.csv as a table; the `info` column becomes a dict per row."""
+    import pandas as pd
+    events = pd.read_csv(path, comment="#")
+    events["label"] = events["label"].fillna("")
+    events["info"] = [json.loads(text) if isinstance(text, str) else {}
+                      for text in events["info"]]
+    return events
+
 
 def read_meta(path):
     """All '# key: value' lines of a CSV as a dict of strings."""
@@ -188,7 +243,8 @@ def load_vicon(path, rpy=True):
 
 
 def load_run(folder):
-    """Everything in a run folder: {'cf': table, 'vicon': table, 'notes': str}.
+    """Everything in a run folder, as a dict: 'cf', 'slow' and 'vicon' tables,
+    'events', 'meta' (run.json) and 'notes'.
 
     Keys are present only for the files that exist.
     """
@@ -196,6 +252,12 @@ def load_run(folder):
     out = {"notes": notes_for(folder / "x")}
     if (folder / "cf.csv").exists():
         out["cf"] = load_cf(folder / "cf.csv")
+    if (folder / "cf_slow.csv").exists():
+        out["slow"] = load_cf(folder / "cf_slow.csv")
     if (folder / "vicon.csv").exists():
         out["vicon"] = load_vicon(folder / "vicon.csv")
+    if (folder / "events.csv").exists():
+        out["events"] = load_events(folder / "events.csv")
+    if (folder / "run.json").exists():
+        out["meta"] = json.loads((folder / "run.json").read_text())
     return out

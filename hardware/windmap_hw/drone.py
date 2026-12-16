@@ -1,17 +1,20 @@
 """Connecting to the Crazyflie safely, and small helpers to read its state.
 
-Nothing in this module (or this package) arms the drone or sends a setpoint.
+Nothing in this module arms the drone or sends a setpoint. The only module
+that does is flight.py.
 """
 import logging
 import threading
 import time
 from contextlib import contextmanager
 
-from . import config
+from . import config, drones
 
 ESTIMATORS = {"0": "auto", "1": "complementary", "2": "kalman"}
+# Meaning of each bit of the supervisor.info log variable (firmware 2026.08).
 SUPERVISOR_BITS = ["can be armed", "armed", "auto armed", "can fly", "flying",
-                   "tumbled", "locked", "crashed"]
+                   "tumbled", "locked", "crashed", "trajectory running",
+                   "trajectory finished", "trajectory control off", "deck fault"]
 _BATTERY_STATES = {0: "on battery", 1: "charging", 2: "charged",
                    3: "low power", 4: "shutdown"}
 _drivers_ready = False
@@ -29,26 +32,34 @@ def _explain(message, uri):
     if "Too many packets lost" in message or "No answer" in message:
         return (f"No reply from the drone at {uri}. Is it switched on? Is "
                 "cfclient or another script still connected to it? Does the "
-                "URI in config.py match?")
+                "address in drones.py match?")
     return f"Could not connect to {uri}: {first}"
 
 
 @contextmanager
-def connect(uri=None, dry_run=False):
+def connect(drone=None, uri=None, dry_run=False, simulated=None):
     """Open the radio link, hand over the cflib Crazyflie object, and always
     close the link again:
 
         with connect() as cf:
             ...
 
+    `drone` is a profile from drones.py or its name (default: the default
+    drone); `uri` overrides its radio address, e.g. to reach a simulator.
     Waits until the drone's parameters are downloaded, so parameters can be
-    read and the radio is free for logging. With dry_run=True no radio is
-    touched and a simulated drone is used.
+    read and the radio is free for logging.
+
+    With dry_run=True no radio is touched and a simulated drone is used:
+    `simulated` if one is given, otherwise one sitting on a desk.
     """
-    uri = uri or config.URI
-    if dry_run:
-        from .fakes import FakeCrazyflie
-        cf = FakeCrazyflie()
+    if not isinstance(drone, drones.DroneProfile):
+        drone = drones.get(drone)
+    uri = uri or drone.uri
+    if dry_run or simulated is not None:
+        if simulated is None:
+            from .fakes import FakeCrazyflie
+            simulated = FakeCrazyflie()
+        cf = simulated
         cf.start()
         print("[dry-run] simulated drone, no radio used")
         try:
@@ -57,6 +68,9 @@ def connect(uri=None, dry_run=False):
             cf.stop()
         return
 
+    if config.hardware_forbidden():
+        raise DroneError(f"{config.NO_HARDWARE_ENV} is set: not connecting to a real drone. "
+                         "Use --dry-run, or unset it.")
     import cflib.crtp
     from cflib.crazyflie import Crazyflie
     from cflib.crazyflie.syncCrazyflie import SyncCrazyflie

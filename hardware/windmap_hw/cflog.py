@@ -12,12 +12,11 @@ import difflib
 import threading
 import time
 from datetime import datetime
-from importlib.metadata import version
 
 from cflib.crazyflie.log import LogConfig
 
 from . import config, drone
-from .recording import CsvLog, notes_for
+from .recording import CsvLog, notes_for, software
 
 SIZES = {"uint8_t": 1, "int8_t": 1, "uint16_t": 2, "int16_t": 2, "FP16": 2,
          "uint32_t": 4, "int32_t": 4, "float": 4}
@@ -112,6 +111,7 @@ class CfLogger:
         self.quiet = quiet
         self.latest = {}                 # newest value of every variable
         self.latest_t = None             # laptop time of the newest packet
+        self.latest_tick_ms = None       # drone clock of the newest packet (ms since power-on)
         self.blocks = []
         self.errors = []
         self._configs = []
@@ -129,6 +129,7 @@ class CfLogger:
         self._count, self._lost = [0] * n, [0] * n
         self._last_tick = [None] * n
         self._first_t, self._last_t = [None] * n, [None] * n
+        self._last_mono = [None] * n     # the same, on the steady clock (see age())
         self._column = {name: i for i, name in enumerate(self.variables)}
         self._stats = {name: [0, 0.0, 0.0, float("inf"), float("-inf")]
                        for name in self.variables}
@@ -210,8 +211,10 @@ class CfLogger:
             if self._first_t[i] is None:
                 self._first_t[i] = t_host
             self._last_t[i] = t_host
+            self._last_mono[i] = time.monotonic()
             self.latest.update(data)
             self.latest_t = t_host
+            self.latest_tick_ms = tick
             for name, value in data.items():
                 s = self._stats[name]
                 s[0] += 1
@@ -241,6 +244,16 @@ class CfLogger:
         return tick
 
     # --- results -----------------------------------------------------------
+    def age(self):
+        """Seconds since the STALEST block last arrived; None until every
+        block has arrived once. The variables travel in several radio packets
+        ("blocks"); if one of them stops, its values in .latest go stale while
+        the others carry on, and this is what notices."""
+        last = getattr(self, "_last_mono", None)
+        if not last or any(t is None for t in last):
+            return None
+        return time.monotonic() - min(last)
+
     def summary(self):
         """Rows, achieved rate and lost packets, per block and in total."""
         end = self._stopped or time.time()
@@ -252,6 +265,9 @@ class CfLogger:
                 "variables": names, "rows": rows, "lost": lost,
                 "rate_hz": (rows - 1) / span if span > 0 else 0.0,
                 "lost_pct": 100.0 * lost / (rows + lost) if rows + lost else 0.0,
+                # How long before the end the last packet came. "Lost" counts
+                # gaps between packets, so a link that dies shows up only here.
+                "silent_s": max(end - self._last_t[i], 0.0) if rows else end - self._started,
             })
         return {"duration_s": end - self._started, "rows": sum(self._count),
                 "lost": sum(self._lost), "blocks": blocks}
@@ -279,6 +295,6 @@ class CfLogger:
         meta["types"] = " ".join(f"{n}:{types[n]}" for n in self.variables)
         meta["columns"] = ("t_host = laptop time the packet arrived (s since 1970); "
                            "tick_ms = drone clock when sampled (ms since boot)")
-        meta["software"] = f"windmap_hw {version('windmap-hw')}, cflib {version('cflib')}"
+        meta["software"] = software()
         meta["notes"] = self.notes if self.notes is not None else notes_for(self.path)
         return meta
