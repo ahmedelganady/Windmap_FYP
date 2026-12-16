@@ -22,7 +22,19 @@ def fly_step(step, keys=None, world=None):
         time.sleep(0.3)
     run = analysis.load(s.run, quiet=True)
     values, report = load_script("e04_first_flights", "analyse").analyse(run)
-    return values, report.failed, run
+    return values, Failed(report.failed, s.outcome, analysis.safety_events(run)), run
+
+
+class Failed(list):
+    """The names of the checks that did not pass. Shown together with how the
+    run ended, so that a test which fails only now and then says why."""
+
+    def __init__(self, names, outcome, safety):
+        super().__init__(names)
+        self.why = f"run {outcome!r}; safety actions {[(e[1], e[2]) for e in safety]}"
+
+    def __repr__(self):
+        return f"{list(self)} ({self.why})"
 
 
 def test_a_jog_that_ends_away_from_the_take_off_point_still_passes(capsys):

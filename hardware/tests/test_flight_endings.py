@@ -11,13 +11,14 @@ import os
 import signal
 import threading
 import time
+from types import SimpleNamespace
 
 import pytest
 from cflib.crazyflie.high_level_commander import HighLevelCommander
 from cflib.crtp.crtpstack import CRTPPort
 
 from windmap_hw import flight, sim
-from windmap_hw.safety import KILL, LAND
+from windmap_hw.safety import KILL, LAND, Limits, Snapshot
 
 from test_flight import (assert_down_and_off, assert_the_laptop_cut_the_motors,
                          assert_the_laptop_landed_it, fly, got, hover, times)
@@ -83,6 +84,103 @@ def test_vicon_jumping_far_away_and_staying_there_lands_the_drone_and_does_not_d
     assert r.session.bridge.withhold or r.session.bridge.lost
     assert world.land_durations and world.land_durations[0] > 1.8     # a descent, not a slam
     assert_the_laptop_landed_it(r)
+
+
+# --- what the monitor believes of Vicon, look by look ------------------------------
+
+class Looks:
+    """The monitor's question "is this Vicon sample the drone?", asked one
+    look at a time, with the clock in the test's hands."""
+
+    def __init__(self):
+        self.link = SimpleNamespace(_seen_last=None, _doubt_since=None, _agree_since=None,
+                                    limits=Limits())
+        self.t = 100.0
+
+    def look(self, vicon, estimate, after_s=0.02):
+        self.t += after_s
+        sample = SimpleNamespace(pos=vicon, t_mono=self.t)
+        return flight.LiveLink._believed(self.link, sample, estimate, Snapshot())
+
+    def steady(self, vicon, estimate, seconds):
+        """Looks every 20 ms for this long; what each one answered."""
+        return [self.look(vicon, estimate) for _ in range(round(seconds / 0.02))]
+
+
+HERE, AWAY = (0.0, 0.0, 1.0), (3.0, 0.0, 1.0)
+
+
+def test_a_pause_alone_does_not_make_the_monitor_doubt_vicon():
+    """The laptop stalls, or the WiFi does: for a quarter of a second the
+    monitor sees no Vicon sample. Vicon comes back where the drone believes
+    it is, so there is nothing to doubt. (Doubting it refused take-offs and,
+    twice in a row, landed a good flight without Vicon.)"""
+    looks = Looks()
+    assert all(looks.steady(HERE, HERE, 1.0))
+    for _ in range(4):                               # pause after pause
+        assert looks.look((0.05, 0.0, 1.0), HERE, after_s=0.25)
+        assert all(looks.steady((0.05, 0.0, 1.0), HERE, 0.2))
+
+
+def test_vicon_coming_back_somewhere_else_after_a_pause_has_to_earn_belief():
+    looks = Looks()
+    assert all(looks.steady(HERE, HERE, 1.0))
+    assert not looks.look((0.5, 0.0, 1.0), HERE, after_s=0.25)   # 0.5 m from the estimate
+    assert not any(looks.steady((0.5, 0.0, 1.0), HERE, 1.0))     # and it stays doubted
+    answers = looks.steady(HERE, HERE, 0.7)                      # back where the drone is:
+    assert not any(answers[:20]) and all(answers[-5:])           # believed after 0.5 s
+
+
+def test_a_jump_is_doubted_even_when_no_look_was_missed():
+    looks = Looks()
+    assert all(looks.steady(HERE, HERE, 1.0))
+    assert not looks.look(AWAY, HERE)                 # 3 m in 20 ms: not a drone
+    assert not any(looks.steady(AWAY, HERE, 0.5))
+    assert not looks.look(HERE, HERE)                 # jumping back is a jump too
+    answers = looks.steady(HERE, HERE, 0.7)
+    assert not any(answers[:20]) and all(answers[-5:])
+
+
+def test_the_very_first_look_is_believed_only_if_the_drone_agrees():
+    assert Looks().look(HERE, HERE)
+    assert Looks().look(HERE, None)                   # no estimate yet: nothing to compare
+    assert not Looks().look(HERE, AWAY)
+
+
+# --- the look before arming --------------------------------------------------------
+
+def miss_vicon(monkeypatch, which):
+    """Make the pre-flight check's own looks miss Vicon: `which(n)` says
+    whether its n-th look (counted from 0) does."""
+    real, count = flight.LiveLink.snapshot, []
+
+    def snapshot(self):
+        snap = real(self)
+        if threading.current_thread() is threading.main_thread():
+            count.append(1)
+            if which(len(count) - 1):
+                snap.from_vicon, snap.position, snap.height_m = False, snap.estimate, None
+        return snap
+    monkeypatch.setattr(flight.LiveLink, "snapshot", snapshot)
+    return count
+
+
+def test_one_look_that_misses_vicon_before_arming_does_not_refuse_the_flight(monkeypatch):
+    """The checks look twice (0 and 1), and twice more just before arming (2
+    and 3). Look 3 misses Vicon; the next one has it again."""
+    count = miss_vicon(monkeypatch, lambda n: n == 3)
+    r = fly(hover(2.0))
+    assert r.completed, r.outcome
+    assert len(count) >= 5
+    vicon_row = [row for row in r.session.meta["preflight"] if row[0] == "Vicon tracking"][0]
+    assert vicon_row[1]
+
+
+def test_vicon_missing_for_good_before_arming_refuses_the_flight(monkeypatch):
+    miss_vicon(monkeypatch, lambda n: n >= 3)
+    r = fly(hover(2.0))
+    assert not r.completed and r.outcome == "not flown: a check failed just before arming"
+    assert got(r.world, "arm") == []
 
 
 # --- landings ---------------------------------------------------------------------

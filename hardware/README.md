@@ -261,11 +261,13 @@ the drone was, or near where it would be by now:
   1 m/s survive a Vicon gap of a quarter of a second.
 
 What the monitor itself believes of Vicon: a drone cannot jump. When Vicon's
-position jumps, or returns after more than 0.1 s, the monitor goes by the
-drone's own estimate, until Vicon has agreed with that estimate to 0.3 m for
-half a second. So a few wild frames outside the flight box do not cut the
-motors, and a Vicon that jumps away and stays there gets the drone landed,
-not dropped.
+position jumps, or returns after more than 0.1 s somewhere other than where
+the drone believes it is, the monitor goes by the drone's own estimate, until
+Vicon has agreed with that estimate to 0.3 m for half a second. So a few wild
+frames outside the flight box do not cut the motors, and a Vicon that jumps
+away and stays there gets the drone landed, not dropped. A pause alone (the
+laptop stalling for a moment, a WiFi hiccup) is not a reason for doubt as
+long as Vicon comes back where the drone believes it is.
 
 Ctrl-C and the other signals are only noted when they arrive; the monitor's
 own thread acts on them at its next look (within 20 ms). A signal interrupts

@@ -731,12 +731,21 @@ class LiveLink:
     def _believed(self, sample, estimate, snap):
         """May the safety monitor take this Vicon sample for the drone's position?
 
-        A real drone cannot jump. So when Vicon's position jumps, or comes
-        back after a gap of more than 0.1 s, the monitor stops believing it,
-        and goes by the drone's own estimate. Vicon is believed again once it
-        has agreed with that estimate (to estimate_error_m) for half a
-        second. Without this, a few wild frames far outside the flight box
-        cut the motors of a drone that was flying well.
+        A real drone cannot jump. So the monitor stops believing Vicon, and
+        goes by the drone's own estimate, when Vicon's position
+          * jumps: it is further from the last one than a drone could have
+            flown in the time between; or
+          * comes back, after more than 0.1 s in which the monitor saw none,
+            somewhere other than where the drone believes it is.
+        Vicon is believed again once it has agreed with the drone's estimate
+        (to estimate_error_m) for half a second. Without this, a few wild
+        frames far outside the flight box cut the motors of a drone that was
+        flying well.
+
+        A pause alone is not a reason for doubt: a laptop that stalls for a
+        moment, or a WiFi hiccup, leaves Vicon where the drone believes it is.
+        (Doubting every pause refused take-offs and, twice in a row, landed a
+        good flight without Vicon.)
 
         (The bridge has its own, stricter test for what is SENT to the drone.
         This one has to keep working when nothing is being sent, as in a
@@ -746,14 +755,15 @@ class LiveLink:
         t = sample.t_mono if sample.t_mono is not None else time.monotonic()
         last = self._seen_last
         self._seen_last = (sample.pos, t)
-        if (last is None or t - last[1] > 0.1
-                or math.dist(sample.pos, last[0])
-                > 0.15 + self.limits.max_speed_ms * max(t - last[1], 0.0)):
+        agrees = (estimate is None
+                  or math.dist(sample.pos, estimate) <= self.limits.estimate_error_m)
+        unseen = last is None or t - last[1] > 0.1
+        jumped = (last is not None and math.dist(sample.pos, last[0])
+                  > 0.15 + self.limits.max_speed_ms * max(t - last[1], 0.0))
+        if jumped or (unseen and not agrees):
             self._doubt_since = self._doubt_since or t
             self._agree_since = None
         if self._doubt_since is not None:
-            agrees = (estimate is None
-                      or math.dist(sample.pos, estimate) <= self.limits.estimate_error_m)
             self._agree_since = (self._agree_since or t) if agrees else None
             if (self._agree_since is not None
                     and t - self._agree_since >= self.limits.vicon_believe_s):
@@ -1171,6 +1181,15 @@ def preflight(link, room, limits, warmup_s, keys_needed=True, watch_s=3.0, real=
     skipped_first = bridge.skipped if bridge is not None else 0
     time.sleep(watch_s)
     snap = link.snapshot()
+    # One look can miss Vicon (a frame that came late). Before calling it
+    # "not tracked", keep looking for up to a second.
+    looked_again = False
+    if vicon is not None and not snap.from_vicon:
+        deadline = time.monotonic() + 1.0
+        while not snap.from_vicon and time.monotonic() < deadline:
+            time.sleep(0.05)
+            snap = link.snapshot()
+        looked_again = snap.from_vicon
     latest = log.latest
 
     age = log.latest_tick_ms / 1000.0 if log.latest_tick_ms is not None else None
@@ -1197,10 +1216,11 @@ def preflight(link, room, limits, warmup_s, keys_needed=True, watch_s=3.0, real=
         lost = vicon.invalid - invalid_first
         stuck = snap.vicon_frozen_s > limits.vicon_frozen_s
         check("Vicon tracking", snap.from_vicon and lost == 0 and not stuck,
-              "the object is not tracked, or its position has just jumped"
+              "the object is not tracked, or its position jumped and has not settled"
               if not snap.from_vicon else
               f"its position has not changed at all for {snap.vicon_frozen_s:.1f} s: "
-              "the stream is stuck" if stuck else f"{lost} frames lost in {watch_s:g} s")
+              "the stream is stuck" if stuck else f"{lost} frames lost in {watch_s:g} s"
+              + (" (missing at one look, back at the next)" if looked_again else ""))
         newest = vicon.latest()
         if newest is not None:
             from . import config
